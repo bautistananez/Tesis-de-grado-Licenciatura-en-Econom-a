@@ -1,0 +1,392 @@
+# =============================================================================
+# Retornos a la educación en Argentina - Replicación con EPH-INDEC
+# Réplica del análisis de Malament (2023) para el 2do trimestre de 2026
+# =============================================================================
+#   INDICE
+#   1. Funciones de lectura y preparación de datos
+#   2. Mercado laboral (Anexo 1)
+#   3. Distribución del ingreso y educación (Figuras 4-7, Tablas 2-3)
+#   4. Ecuaciones de Mincer (Tabla 4) y retornos por nivel
+#   
+#   PARTE 2: Análisis de mercado de Universitarios incompletos que asisten y
+#   trabajan
+# =============================================================================
+
+paquetes <- c("tidyverse", "broom", "modelsummary", "scales")
+nuevos <- paquetes[!paquetes %in% rownames(installed.packages())]
+if (length(nuevos) > 0) install.packages(nuevos)
+invisible(lapply(paquetes, library, character.only = TRUE))
+
+dir.create("salidas", showWarnings = FALSE)
+
+# ---- 1. LECTURA Y PREPARACIÓN -------------------------------------------------
+
+library(readxl)
+base <- read_excel("~/Downloads/EPH_usu_2_Trim_2026_xls LIMPIO/usu_individual_T226.xlsx")
+View(base)
+
+# Años de educación imputados por nivel (NIVEL_ED), siguiendo el paper:
+#  1 Primaria incompleta (<=6; se imputa 3, SUPUESTO propio), 2 Primaria completa (7),
+#  3 Secundaria incompleta (9.5), 4 Secundaria completa (12),
+#  5 Universitaria incompleta (14.5), 6 Universitaria completa (17), 7 Sin instrucción (0)
+anios_por_nivel <- c(`1` = 3.5, `2` = 7, `3` = 9.5, `4` = 12, `5` = 14.5, `6` = 17, `7` = 0)
+
+preparar <- function(df) {
+  df |>
+    mutate(across(any_of(c("CH04", "CH06", "CH12", "CH13", "NIVEL_ED", "ESTADO",
+                           "CAT_OCUP", "P21", "PP3E_TOT", "PP07H",
+                           "PONDERA", "PONDIIO")),
+                  ~ suppressWarnings(as.numeric(.x)))) |>
+    mutate(
+      genero = factor(CH04, levels = 1:2, labels = c("Varón", "Mujer")),
+      anios_educ = unname(anios_por_nivel[as.character(NIVEL_ED)]),
+      # Nivel educativo agrupado en 6 categorías (Modelo 2). Base: primaria incompleta
+      # (incluye sin instrucción)
+      nivel6 = case_when(
+        NIVEL_ED %in% c(1, 7) ~ "1_PrimInc",
+        NIVEL_ED == 2 ~ "2_PrimComp",
+        NIVEL_ED == 3 ~ "3_SecInc",
+        NIVEL_ED == 4 ~ "4_SecComp",
+        NIVEL_ED == 5 ~ "5_UnivInc",
+        NIVEL_ED == 6 ~ "6_UnivComp",
+        TRUE ~ NA_character_),
+      # Máximo nivel cursado (CH12) agrupado, para las Tablas 2 y 3 y las Figuras 5-7
+      nivel_ch12 = case_when(
+        CH12 %in% c(2, 3) ~ "Primario",      # Primario + EGB
+        CH12 %in% c(4, 5) ~ "Secundario",    # Secundario + Polimodal
+        CH12 == 6 ~ "Terciario",
+        CH12 == 7 ~ "Universitario",
+        CH12 == 8 ~ "Posgrado Univ.",
+        TRUE ~ NA_character_),
+      termino = case_when(CH13 == 1 ~ TRUE, CH13 == 2 ~ FALSE, TRUE ~ NA),
+      horas_mes = PP3E_TOT * 4.33,
+      salario_hora = P21 / horas_mes,
+      lnw = log(salario_hora),
+      exper = CH06 - anios_educ - 6,
+      exper2 = exper^2
+    ) |>
+    mutate(
+      nivel_ch12 = factor(nivel_ch12, levels = c("Primario", "Secundario", "Terciario",
+                                                 "Universitario", "Posgrado Univ."))
+    )
+}
+
+# Muestra para Mincer: ocupados con ingreso > 0, 18-65 años, horas válidas y nivel educativo válido
+muestra_mincer <- function(d) {
+  d |>
+    filter(ESTADO == 1, P21 > 0, CH06 >= 18, CH06 <= 65,
+           PP3E_TOT > 0, PP3E_TOT <= 168, !is.na(NIVEL_ED), NIVEL_ED %in% 1:7,
+           is.finite(lnw), exper >= 0)
+}
+
+
+base <- preparar(base)
+cat("Observaciones base principal:", nrow(base), "\n")
+View(base)
+
+# ---- 2. MERCADO LABORAL (Figura 10 / Anexo 1) -----------------------------------
+
+pob <- base |> filter(ESTADO %in% 1:3)   # excluye menores de 10 años (ESTADO = 4)
+indicadores <- tibble(
+  Ocupados    = sum(pob$PONDERA[pob$ESTADO == 1]),
+  Desocupados = sum(pob$PONDERA[pob$ESTADO == 2]),
+  Inactivos   = sum(pob$PONDERA[pob$ESTADO == 3])
+) |>
+  mutate(Poblacion = Ocupados + Desocupados + Inactivos,
+         PEA = Ocupados + Desocupados,
+         `Tasa actividad (%)`    = 100 * PEA / Poblacion,
+         `Tasa empleo (%)`       = 100 * Ocupados / Poblacion,
+         `Tasa desocupacion (%)` = 100 * Desocupados / PEA)
+print(indicadores |> pivot_longer(everything(), names_to = "Indicador", values_to = "Valor"))
+write_csv(indicadores, file.path("salidas", "indicadores_mercado_laboral.csv"))
+
+# ---- 3. INGRESO Y EDUCACIÓN ---------------------------------------------------------
+
+ocup <- base |> filter(ESTADO == 1, P21 > 0)
+
+# Estadísticas descriptivas (Figura 3)
+desc <- ocup |>
+  select(P21, CH06, NIVEL_ED, CH12) |>
+  pivot_longer(everything(), names_to = "variable") |>
+  group_by(variable) |>
+  summarise(n_unicos = n_distinct(value), media = mean(value, na.rm = TRUE),
+            sd = sd(value, na.rm = TRUE), min = min(value, na.rm = TRUE),
+            mediana = median(value, na.rm = TRUE), max = max(value, na.rm = TRUE))
+print(desc)
+
+# Ingreso medio y en dólares
+ingreso_medio <- weighted.mean(ocup$P21, ocup$PONDIIO, na.rm = TRUE)
+cat("Ingreso laboral medio ponderado (P21): $", round(ingreso_medio), "\n")
+
+
+# Para los gráficos se recorta el 1% superior (el paper corta en el máximo de su muestra)
+tope <- quantile(ocup$P21, 0.99)
+og <- ocup |> filter(P21 <= tope)
+
+# Figura 4: distribución del ingreso
+g4 <- ggplot(og, aes(P21, weight = PONDIIO)) +
+  geom_histogram(bins = 30, fill = "#E8837A", color = "grey60") +
+  scale_x_continuous(labels = label_number(big.mark = ".", decimal.mark = ",")) +
+  labs(x = "Ingreso de la ocupación principal (P21)", y = "Frecuencia ponderada",
+       title = "Distribución del ingreso laboral", caption = "Fuente: Elaboración propia en base a EPH (INDEC).") +
+  theme_minimal()
+ggsave(file.path("salidas", "fig4_distribucion_ingreso.png"), g4, width = 8, height = 5, dpi = 300)
+
+# Figura 5: densidad por máximo nivel educativo
+dens <- og |> filter(!is.na(nivel_ch12)) |>
+  group_by(nivel_ch12) |> mutate(w = PONDIIO / sum(PONDIIO)) |> ungroup()
+g5 <- ggplot(dens, aes(P21, weight = w, color = nivel_ch12)) +
+  geom_density(linewidth = 0.8) +
+  scale_x_continuous(labels = label_number(big.mark = ".", decimal.mark = ",")) +
+  labs(x = "Ingreso de la ocupación principal", y = "Densidad", color = "CH12",
+       title = "Ingreso por máximo nivel de estudios alcanzado", caption = "Fuente: Elaboración propia en base a EPH (INDEC).") +
+  theme_minimal()
+ggsave(file.path("salidas", "fig5_densidad_por_nivel.png"), g5, width = 9, height = 5, dpi = 300)
+
+# Figura 6: densidad por nivel y género
+densg <- og |> filter(!is.na(nivel_ch12), !is.na(genero)) |>
+  group_by(nivel_ch12, genero) |> mutate(w = PONDIIO / sum(PONDIIO)) |> ungroup()
+g6 <- ggplot(densg, aes(P21, weight = w, color = genero)) +
+  geom_density(linewidth = 0.8) +
+  facet_wrap(~ nivel_ch12, scales = "free_y") +
+  scale_x_continuous(labels = label_number(big.mark = ".", decimal.mark = ",")) +
+  labs(x = "Ingreso de la ocupación principal", y = "Densidad", color = "CH04",
+       title = "Ingreso de la ocupación principal por nivel educativo y género", caption = "Fuente: Elaboración propia en base a EPH (INDEC).") +
+  theme_minimal()
+ggsave(file.path("salidas", "fig6_densidad_nivel_genero.png"), g6, width = 11, height = 7, dpi = 300)
+
+# Figura 7: boxplot por nivel (sin ponderar, como es habitual en boxplots)
+g7 <- og |> filter(!is.na(nivel_ch12)) |>
+  ggplot(aes(nivel_ch12, P21, fill = nivel_ch12)) +
+  geom_boxplot(show.legend = FALSE) + coord_flip() +
+  scale_y_continuous(labels = label_number(big.mark = ".", decimal.mark = ",")) +
+  labs(x = "Máximo nivel educativo alcanzado", y = "Ingreso de la ocupación principal",
+       title = "Boxplot del ingreso por máximo nivel de estudios alcanzado", caption = "Fuente: Elaboración propia en base a EPH (INDEC).") +
+  theme_minimal()
+ggsave(file.path("salidas", "fig7_boxplot_ingreso_nivel.png"), g7, width = 8, height = 5, dpi = 300)
+
+# --- Tabla 2: salario según haya finalizado o no el nivel, frecuencia y tasa de finalización
+# Frecuencia: % de personas (18+) de cada género cuyo máximo nivel cursado es ese.
+# Tasa de finalización: % que lo terminó (CH13 = 1) entre quienes cursaron ese nivel.
+adultos <- base |> filter(CH06 >= 18, ESTADO %in% 1:3, !is.na(nivel_ch12), !is.na(genero))
+
+tabla2_sal <- ocup |>
+  filter(!is.na(nivel_ch12), !is.na(termino)) |>
+  group_by(nivel_ch12, termino) |>
+  summarise(salario = weighted.mean(P21, PONDIIO), .groups = "drop") |>
+  mutate(termino = if_else(termino, "Finalizado", "No finalizado")) |>
+  pivot_wider(names_from = termino, values_from = salario)
+
+tabla2_frec <- adultos |>
+  group_by(genero, nivel_ch12) |>
+  summarise(peso = sum(PONDERA), .groups = "drop_last") |>
+  mutate(frecuencia = 100 * peso / sum(peso)) |>
+  select(-peso) |>
+  pivot_wider(names_from = genero, values_from = frecuencia, names_prefix = "Frec_")
+
+tabla2_fin <- adultos |>
+  filter(!is.na(termino)) |>
+  group_by(genero, nivel_ch12) |>
+  summarise(tasa = 100 * sum(PONDERA[termino]) / sum(PONDERA), .groups = "drop") |>
+  pivot_wider(names_from = genero, values_from = tasa, names_prefix = "Fin_")
+
+tabla2 <- tabla2_sal |> left_join(tabla2_frec, by = "nivel_ch12") |>
+  left_join(tabla2_fin, by = "nivel_ch12")
+print(tabla2)
+write_csv(tabla2, file.path("salidas", "tabla2_salarios_por_nivel.csv"))
+
+# --- Tabla 3: salario y horas trabajadas por nivel y género
+tabla3 <- ocup |>
+  filter(!is.na(nivel_ch12), !is.na(genero), PP3E_TOT > 0, PP3E_TOT <= 168) |>
+  group_by(nivel_ch12, genero) |>
+  summarise(salario = weighted.mean(P21, PONDIIO),
+            horas = weighted.mean(PP3E_TOT, PONDERA), .groups = "drop") |>
+  pivot_wider(names_from = genero, values_from = c(salario, horas))
+
+tabla3_tot <- ocup |>
+  filter(!is.na(nivel_ch12)) |>
+  group_by(nivel_ch12) |>
+  summarise(salario_prom = weighted.mean(P21, PONDIIO),
+            poblacion = sum(PONDERA), .groups = "drop")
+tabla3 <- left_join(tabla3_tot, tabla3, by = "nivel_ch12")
+print(tabla3)
+write_csv(tabla3, file.path("salidas", "tabla3_salario_horas_genero.csv"))
+
+# ---- 4. ECUACIONES DE MINCER ------------------------------------------------------------
+
+reg <- muestra_mincer(base)
+pesos <- if (FALSE) reg$PONDIIO else NULL
+
+# Modelo 1: retorno promedio por año adicional de educación
+m1 <- lm(lnw ~ anios_educ + exper + exper2, data = reg, weights = pesos)
+# Modelo 2: dummies por nivel (base: primaria incompleta / sin instrucción)
+m2 <- lm(lnw ~ nivel6 + exper + exper2, data = reg, weights = pesos)
+
+# Tabla 4
+cm <- c(
+  "(Intercept)"             = "Constante",
+  "anios_educ"              = "Años de educación",
+  "nivel62_PrimComp"        = "Primario completo",
+  "nivel63_SecInc"          = "Secundario incompleto",
+  "nivel64_SecComp"         = "Secundario completo",
+  "nivel65_UnivInc"         = "Universitario incompleto",
+  "nivel66_UnivComp"        = "Universitario completo",
+  "exper"                   = "Experiencia",
+  "exper2"                  = "Experiencia al cuadrado"
+)
+
+modelsummary(list("Modelo 1" = m1, "Modelo 2" = m2), stars = TRUE,
+             coef_map = cm,
+             notes = "Fuente: Elaboración propia en base a EPH (Indec).",
+             gof_map = c("nobs", "r.squared"),
+             output = file.path("salidas", "tabla4_regresiones.html"))
+modelsummary(list("Modelo 1" = m1, "Modelo 2" = m2), stars = TRUE,
+             coef_map = cm,
+             notes = "Fuente: Elaboración propia en base a EPH (Indec).",
+             gof_map = c("nobs", "r.squared"))
+
+b1 <- coef(m1)["anios_educ"]
+cat(sprintf("\nRetorno por año adicional de educación: %.2f%%  (exacto: %.2f%%)\n",
+            100 * b1, 100 * (exp(b1) - 1)))
+cat(sprintf("Retorno por año de experiencia: %.2f%%\n", 100 * coef(m1)["exper"]))
+
+# Retornos por nivel (Modelo 2)
+b <- coef(m2)
+bpc <- b["nivel62_PrimComp"]; bsi <- b["nivel63_SecInc"]; bsc <- b["nivel64_SecComp"]
+bui <- b["nivel65_UnivInc"];  buc <- b["nivel66_UnivComp"]
+S_pi <- unname(anios_por_nivel["1"])   # años imputados a primaria incompleta
+
+retornos <- tibble(
+  nivel = c(
+    "Prim. C. / Prim. I.",
+    "Secund. I. / Prim. C.",
+    "Secund. C. / Secund. I.",
+    "Univ. I. / Secund. C.",
+    "Univ. C. / Univ. I.",
+    "Univ. C. / Secund. C."
+  ),
+  retorno_marginal = c(
+    bpc / (7 - S_pi),
+    (bsi - bpc) / (9.5 - 7),
+    (bsc - bsi) / (12 - 9.5),
+    (bui - bsc) / (14.5 - 12),
+    (buc - bui) / (17 - 14.5),
+    (buc - bsc) / (17 - 12)    # Universitario completo vs. Secundario completo (5 años de diferencia)
+  )
+) |> 
+  mutate(retorno_marginal = round(100 * retorno_marginal, 1))
+
+print(retornos)
+write_csv(retornos, file.path("salidas", "retornos_por_nivel_secuencial.csv"))
+
+# =============================================================================
+# Análsis de Universitarios que trabajan
+# =============================================================================
+
+base_uni_lab <- base |>
+  filter(CH12 == 7, CH13 == 2, CH10 == 1, ESTADO %in% 1:3) |>
+  mutate(
+    # Subocupación horaria (INDEC): ocupado que trabaja menos de 35 hs, desea trabajar
+    # más y está disponible -> INTENSI == 1
+    subocupado   = INTENSI == 1,
+    menos_35h    = PP3E_TOT > 0 & PP3E_TOT < 35,
+    quiere_mas   = PP03G == 1,                
+    parcial_vol  = menos_35h & !subocupado,    # trabaja poco pero NO quiere/puede más
+    informal     = CAT_OCUP == 3 & PP07H == 2  # asalariado sin descuento jubilatorio
+  )
+
+cat("\nCasos sin ponderar (universitarios incompletos que asisten):", nrow(base_uni_lab), "\n")
+cat("Población expandida:", format(round(sum(base_uni_lab$PONDERA)), big.mark = "."), "\n")
+# ATENCIÓN: revisar el n antes de interpretar. Si es chico, ver nota final.
+
+pct <- function(x, w) 100 * sum(w[which(x)], na.rm = TRUE) / sum(w[!is.na(x)])
+wmediana <- function(x, w) {
+  o <- order(x); x <- x[o]; w <- w[o]
+  x[which(cumsum(w) >= sum(w) / 2)[1]]
+}
+
+# ---- 2. ¿TRABAJAN? Condición de actividad ------------------------------------------------
+
+actividad <- base_uni_lab |>
+  summarise(
+    n = n(),
+    poblacion = sum(PONDERA),
+    `% ocupados`    = pct(ESTADO == 1, PONDERA),
+    `% desocupados` = pct(ESTADO == 2, PONDERA),
+    `% inactivos`   = pct(ESTADO == 3, PONDERA),
+    `Tasa de actividad (%)`    = pct(ESTADO %in% 1:2, PONDERA),
+    `Tasa de desocupación (%)` = 100 * sum(PONDERA[ESTADO == 2]) / sum(PONDERA[ESTADO %in% 1:2]))
+print(t(actividad))
+write_csv(actividad, file.path("salidas", "uni_inc_actividad.csv"))
+
+# ---- 3. HORAS Y SUBOCUPACIÓN (entre ocupados, ponderador PONDERA) ---------------------------
+
+oc <- base_uni_lab |> filter(ESTADO == 1, PP3E_TOT > 0, PP3E_TOT <= 168)
+
+horas_sub <- oc |>
+  summarise(
+    n_ocupados = n(),
+    `Horas semanales medias`   = weighted.mean(PP3E_TOT, PONDERA),
+    `Horas semanales medianas` = wmediana(PP3E_TOT, PONDERA),
+    `% trabaja menos de 35 hs` = pct(menos_35h, PONDERA),
+    `% subocupado (INTENSI=1)` = pct(subocupado, PONDERA),
+    `% parcial voluntario`     = pct(parcial_vol, PONDERA),
+    `% desea trabajar más hs`  = pct(quiere_mas, PONDERA),
+    `% asalariado informal`    = pct(informal, PONDERA))
+print(t(horas_sub))
+write_csv(horas_sub, file.path("salidas", "uni_inc_horas_subocupacion.csv"))
+
+# ---- 4. INGRESOS (entre ocupados con ingreso, ponderador PONDIIO) ---------------------------
+
+ing <- oc |> filter(P21 > 0, is.finite(salario_hora))
+
+ingresos <- ing |>
+  summarise(
+    n_con_ingreso = n(),
+    `Ingreso laboral mensual medio (P21)`   = weighted.mean(P21, PONDIIO),
+    `Ingreso laboral mensual mediano (P21)` = wmediana(P21, PONDIIO),
+    `Ingreso laboral por hora medio`        = weighted.mean(salario_hora, PONDIIO),
+    `Ingreso laboral por hora mediano`      = wmediana(salario_hora, PONDIIO)
+  )
+
+print(t(ingresos))
+write_csv(ingresos, file.path("salidas", "uni_inc_ingresos_laborales.csv"))
+
+# ---- 5. INTERVALOS DE CONFIANZA (aproximados) ------------------------------------------------
+# Diseño simple con ponderadores: ignora la estratificación/conglomerados de la EPH,
+# por lo que subestima el error real.
+library(survey)
+
+dsv_ing <- svydesign(ids = ~1, weights = ~PONDIIO, data = ing)
+print(confint(svymean(~P21 + salario_hora, dsv_ing)))
+
+dsv_oc <- svydesign(ids = ~1, weights = ~PONDERA,
+                    data = oc |> mutate(sub_num = as.numeric(subocupado),
+                                        men35 = as.numeric(menos_35h)))
+print(confint(svymean(~sub_num + men35, dsv_oc, na.rm = TRUE)))
+
+dsv_act <- svydesign(ids = ~1, weights = ~PONDERA,
+                     data = base_uni_lab |> mutate(ocupado = as.numeric(ESTADO == 1)))
+print(confint(svymean(~ocupado, dsv_act)))
+
+# ---- 6. GRÁFICOS -------------------------------------------------------------------------------
+
+g1 <- ggplot(oc |> filter(PP3E_TOT <= 100), aes(PP3E_TOT, weight = PONDERA)) +
+  geom_histogram(binwidth = 5, boundary = 0, fill = "#3B3F5C", color = "white") +
+  geom_vline(xintercept = 35, linetype = "dashed") +
+  labs(x = "Horas semanales (ocupación principal)", y = "Frecuencia ponderada",
+       title = "Horas trabajadas - universitarios incompletos que asisten",
+       subtitle = "Línea punteada: 35 horas (umbral de subocupación)", 
+       caption = "Fuente: Elaboración propia en base a EPH (INDEC).") +
+  theme_minimal()
+ggsave(file.path("salidas", "uni_inc_horas.png"), g1, width = 8, height = 5, dpi = 300)
+
+tope_h <- quantile(ing$salario_hora, 0.99)
+g2 <- ggplot(ing |> filter(salario_hora <= tope_h), aes(salario_hora, weight = PONDIIO)) +
+  geom_histogram(bins = 30, fill = "#E8837A", color = "white") +
+  scale_x_continuous(labels = label_number(big.mark = ".", decimal.mark = ",")) +
+  labs(x = "Ingreso por hora (pesos corrientes)", y = "Frecuencia ponderada",
+       title = "Ingreso por hora - universitarios incompletos que asisten",
+       caption = "Fuente: Elaboración propia en base a EPH (INDEC).") +
+  theme_minimal()
+ggsave(file.path("salidas", "uni_inc_ingreso_hora.png"), g2, width = 8, height = 5, dpi = 300)
